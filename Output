@@ -1,0 +1,167 @@
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using Bytes = std::vector<unsigned char>;
+
+class XORFabric {
+public:
+    static Bytes process(
+        const Bytes& input,
+        const Bytes& mask
+    ) {
+        if (input.size() != mask.size()) {
+            throw std::invalid_argument("Size mismatch");
+        }
+
+        Bytes output(input.size());
+
+        const unsigned int workers =
+            std::max(1u, std::thread::hardware_concurrency());
+
+        const size_t chunk =
+            (input.size() + workers - 1) / workers;
+
+        std::vector<std::thread> threads;
+
+        for (unsigned int i = 0; i < workers; ++i) {
+            size_t start = i * chunk;
+            size_t end = std::min(start + chunk, input.size());
+
+            if (start >= end) break;
+
+            threads.emplace_back([&, start, end]() {
+                for (size_t j = start; j < end; ++j) {
+                    output[j] = input[j] ^ mask[j];
+                }
+            });
+        }
+
+        for (auto& thread : threads) {
+            thread.join();
+        }
+
+        return output;
+    }
+};
+
+class ATProtoCrypto {
+private:
+    std::array<unsigned char,
+        crypto_aead_xchacha20poly1305_ietf_KEYBYTES> key{};
+
+public:
+    ATProtoCrypto() {
+        randombytes_buf(key.data(), key.size());
+    }
+
+    Bytes encrypt(const Bytes& plaintext) {
+        std::array<unsigned char,
+            crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+
+        randombytes_buf(nonce.data(), nonce.size());
+
+        Bytes ciphertext(
+            plaintext.size() +
+            crypto_aead_xchacha20poly1305_ietf_ABYTES +
+            nonce.size()
+        );
+
+        std::copy(nonce.begin(), nonce.end(),
+                  ciphertext.begin());
+
+        unsigned long long ciphertext_len = 0;
+
+        if (crypto_aead_xchacha20poly1305_ietf_encrypt(
+            ciphertext.data() + nonce.size(),
+            &ciphertext_len,
+            plaintext.data(),
+            plaintext.size(),
+            nullptr,
+            0,
+            nullptr,
+            nonce.data(),
+            key.data()
+        ) != 0) {
+            throw std::runtime_error("Encryption failed");
+        }
+
+        ciphertext.resize(nonce.size() + ciphertext_len);
+
+        return ciphertext;
+    }
+
+    Bytes decrypt(const Bytes& ciphertext) {
+        constexpr size_t NONCE_SIZE =
+            crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+
+        if (ciphertext.size() <
+            NONCE_SIZE +
+            crypto_aead_xchacha20poly1305_ietf_ABYTES) {
+            throw std::runtime_error("Invalid ciphertext");
+        }
+
+        const unsigned char* nonce = ciphertext.data();
+
+        Bytes plaintext(
+            ciphertext.size() -
+            NONCE_SIZE -
+            crypto_aead_xchacha20poly1305_ietf_ABYTES
+        );
+
+        unsigned long long plaintext_len = 0;
+
+        if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+            plaintext.data(),
+            &plaintext_len,
+            nullptr,
+            ciphertext.data() + NONCE_SIZE,
+            ciphertext.size() - NONCE_SIZE,
+            nullptr,
+            0,
+            nonce,
+            key.data()
+        ) != 0) {
+            throw std::runtime_error("Authentication failed");
+        }
+
+        plaintext.resize(plaintext_len);
+
+        return plaintext;
+    }
+};
+
+int main() {
+    if (sodium_init() < 0) {
+        return 1;
+    }
+
+    ATProtoCrypto crypto;
+
+    std::string message =
+        "ATProto XOR cryptographic architecture";
+
+    Bytes plaintext(message.begin(), message.end());
+
+    Bytes encrypted = crypto.encrypt(plaintext);
+    Bytes decrypted = crypto.decrypt(encrypted);
+
+    std::cout << "Original: " << message << '\n';
+
+    std::cout << "Encrypted bytes: "
+              << encrypted.size() << '\n';
+
+    std::cout << "Decrypted: "
+              << std::string(decrypted.begin(), decrypted.end())
+              << '\n';
+
+    return 0;
+}
